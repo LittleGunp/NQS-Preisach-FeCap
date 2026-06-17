@@ -1,0 +1,213 @@
+//
+// Two-terminal non-quasi-static Preisach ferroelectric capacitor.
+//
+// This model keeps the external device as a physical two-terminal FeCap:
+//
+//   XFE pos neg pfecap
+//
+// The terminal voltage V(pos,neg) drives a delayed internal voltage Vint.
+// The Preisach polarization history is updated from Vint, while the fast
+// non-ferroelectric dielectric charge follows the terminal voltage directly.
+//
+//   Vapp  = V(pos,neg)
+//   Vint  = delayed(Vapp)
+//   Qdens = P_fe(Vint, history) + eps0*epsFE_r*Vapp/tFE
+//   I     = area*dQdens/dt + gleak*Vapp
+//
+// nqs_order:
+//   0 : quasi-static fallback, Vint = Vapp
+//   1 : first-order delay, tau*dVint/dt + Vint = Vapp
+//   2 : second-order delay,
+//       dVint/dt = Vrate
+//       dVrate/dt = omega0^2*(Vapp - Vint) - 2*zeta*omega0*Vrate
+//
+
+`include "constants.vams"
+`include "disciplines.vams"
+
+`define EPS0    8.85e-12
+`define NUM_PTS 1000
+
+module pfecap(pos, neg);
+
+inout pos, neg;
+electrical pos, neg;
+
+electrical nint, nrate;
+
+parameter real tFE      = 20e-9 from (0:inf);      // Ferroelectric thickness (m)
+parameter real Ec       = 65e6  from [0:inf);      // Coercive field (V/m)
+parameter real epsFE_r  = 20    from (0:inf);      // Linear dielectric constant
+parameter real Qs       = 0.25  from [0:inf);      // Saturation polarization (C/m^2)
+parameter real a        = 1.0   from [0:inf);      // tanh slope factor
+parameter real area     = 1e-12 from (0:inf);      // Device area (m^2)
+parameter real gleak    = 1e-12 from [0:inf);      // Parallel leakage conductance (S)
+parameter real errval_v = 1e-5  from [1e-9:1e-1];  // History update threshold (V)
+
+parameter integer nqs_order = 1 from [0:2];        // 0=off, 1=first-order, 2=second-order
+parameter real tau     = 80e-9  from (0:inf);      // First-order delay time constant (s)
+parameter real omega0  = 12e6   from (0:inf);      // Second-order natural frequency (rad/s)
+parameter real zeta    = 3.0    from (0:inf);      // Second-order damping ratio
+parameter integer verbose = 0   from [0:1];
+
+real Vprev;
+real dir;
+real a_V[`NUM_PTS:0];
+real a_P[`NUM_PTS:0];
+integer a_n;
+real b_V[`NUM_PTS:0];
+real b_P[`NUM_PTS:0];
+integer b_n;
+
+real Vapp;
+real Vferro;
+real m_old, b_old;
+real m_cur, b_cur;
+real Qden;
+real Vc;
+integer counter;
+
+analog function real F;
+input Volt_in, dir_in;
+real Volt_in, dir_in;
+    begin
+    F = Qs * tanh(a * (Volt_in - dir_in * Ec * tFE));
+    end
+endfunction
+
+analog function real calc_m;
+input aP, bP, aF, bF;
+real aP, bP, aF, bF;
+real DF;
+    begin
+    DF = aF - bF;
+    if (DF != 0.0)
+        calc_m = (aP - bP) / DF;
+    else
+        calc_m = 1.0;
+    end
+endfunction
+
+analog function real calc_b;
+input aP, bP, aF, bF;
+real aP, bP, aF, bF;
+real DF;
+    begin
+    DF = aF - bF;
+    if (DF != 0.0)
+        calc_b = (bP * aF - aP * bF) / DF;
+    else
+        calc_b = 0.0;
+    end
+endfunction
+
+analog function real P;
+input Volt_in, dir_in, m_in, b_in;
+real Volt_in, dir_in, m_in, b_in;
+    begin
+    P = F(Volt_in, dir_in) * m_in + b_in;
+    end
+endfunction
+
+analog begin
+    Vapp = V(pos, neg);
+
+    if (nqs_order == 0) begin
+        Vferro = Vapp;
+        I(nint) <+ V(nint);
+        I(nrate) <+ V(nrate);
+    end else if (nqs_order == 1) begin
+        I(nint) <+ tau * ddt(V(nint)) + V(nint) - Vapp;
+        I(nrate) <+ V(nrate);
+        Vferro = V(nint);
+    end else begin
+        I(nint) <+ ddt(V(nint)) - V(nrate);
+        I(nrate) <+ ddt(V(nrate)) - (omega0 * omega0 * (Vapp - V(nint))
+                    - 2.0 * zeta * omega0 * V(nrate));
+        Vferro = V(nint);
+    end
+
+    @(initial_step or initial_step("static")) begin
+        Vc = Ec * tFE;
+        a_n = 0;
+        b_n = 0;
+
+        a_V[0] = -0.1;
+        a_P[0] = 0.0;
+        dir = 1.0;
+        while (a_P[0] > -Qs) begin
+            a_V[0] = a_V[0] * 2.0;
+            a_P[0] = F(a_V[0], dir);
+        end
+
+        b_V[0] = 0.1;
+        b_P[0] = 0.0;
+        dir = -1.0;
+        while (b_P[0] < Qs) begin
+            b_V[0] = b_V[0] * 2.0;
+            b_P[0] = F(b_V[0], dir);
+        end
+
+        dir = 1.0;
+        Vprev = Vferro;
+
+        if (verbose > 0)
+            $strobe("PFECAP_NQS[%m]: init nqs_order=%d Vc=%g Va=%g Pa=%g Vb=%g Pb=%g",
+                    nqs_order, Vc, a_V[0], a_P[0], b_V[0], b_P[0]);
+    end
+
+    m_old = calc_m(a_P[a_n], b_P[b_n], F(a_V[a_n], dir), F(b_V[b_n], dir));
+    b_old = calc_b(a_P[a_n], b_P[b_n], F(a_V[a_n], dir), F(b_V[b_n], dir));
+
+    if (abs(Vferro - Vprev) > errval_v) begin
+        if (Vferro < a_V[a_n]) begin
+            if ((a_n > 0) && (b_n > 0)) begin
+                a_n = a_n - 1;
+                b_n = b_n - 1;
+            end
+            dir = -1.0;
+        end else if (Vferro > b_V[b_n]) begin
+            if ((a_n > 0) && (b_n > 0)) begin
+                a_n = a_n - 1;
+                b_n = b_n - 1;
+            end
+            dir = 1.0;
+        end else begin
+            if ((dir == 1.0) && (Vferro < Vprev)) begin
+                if (b_n < `NUM_PTS) begin
+                    b_P[b_n + 1] = P(Vprev, dir, m_old, b_old);
+                    b_V[b_n + 1] = Vprev;
+                    b_n = b_n + 1;
+                end
+                dir = -1.0;
+            end else if ((dir == -1.0) && (Vferro > Vprev)) begin
+                if (a_n < `NUM_PTS) begin
+                    a_P[a_n + 1] = P(Vprev, dir, m_old, b_old);
+                    a_V[a_n + 1] = Vprev;
+                    a_n = a_n + 1;
+                end
+                dir = 1.0;
+            end
+        end
+
+        if (verbose > 0) begin
+            $strobe("PFECAP_NQS[%m]: t=%g Vapp=%g Vint=%g Vprev=%g dir=%g a_n=%d b_n=%d",
+                    $abstime, Vapp, Vferro, Vprev, dir, a_n, b_n);
+            for (counter = 0; counter <= a_n; counter = counter + 1)
+                $strobe("PFECAP_NQS[%m]: Va[%d]=%g", counter, a_V[counter]);
+            for (counter = 0; counter <= b_n; counter = counter + 1)
+                $strobe("PFECAP_NQS[%m]: Vb[%d]=%g", counter, b_V[counter]);
+        end
+
+        Vprev = Vferro;
+    end
+
+    m_cur = calc_m(a_P[a_n], b_P[b_n], F(a_V[a_n], dir), F(b_V[b_n], dir));
+    b_cur = calc_b(a_P[a_n], b_P[b_n], F(a_V[a_n], dir), F(b_V[b_n], dir));
+    Qden = P(Vferro, dir, m_cur, b_cur) + epsFE_r * `EPS0 * Vapp / tFE;
+
+    I(pos, neg) <+ area * ddt(Qden);
+    I(pos, neg) <+ gleak * Vapp;
+end
+
+endmodule

@@ -1,0 +1,20 @@
+cff-version: 1.2.0
+title: NQS Preisach FeCap
+message: "If you use this model, please cite the GitHub repository and the Preisach/NQS literature listed in the README."
+type: software
+authors:
+  - family-names: Gunp
+    given-names: Little
+repository-code: "https://github.com/LittleGunp/NQS-Preisach-FeCap"
+license: MIT
+version: 0.1.0
+date-released: 2026-06-17
+keywords:
+  - FeCap
+  - ferroelectric capacitor
+  - Preisach
+  - Verilog-A
+  - HSPICE
+  - non-quasi-static
+  - compact model
+
